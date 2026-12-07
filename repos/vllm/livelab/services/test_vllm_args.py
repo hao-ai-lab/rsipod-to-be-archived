@@ -33,6 +33,11 @@ CASES = {
     "eager_worker": ["M", "--enforce-eager", "--worker-cls", "a.B"],
     "no_model": ["--port", "8123"],
     "bad_flag": ["M", "--no-such-flag"],
+    # Reproduces a `--compilation-config` JSON blob that lost its quoting in transit (e.g. a
+    # `RSIPOD_VLLM_EXTRA` env var round-tripped through `shlex.split`/`shlex.join` without the
+    # JSON itself single-quoted): the value arrives pre-split into argv fragments.
+    "split_json": ["M", "--compilation-config",
+                   "{prefill_cudagraph_capture_token_sizes:", "[128,256,384]}"],
     "reconfig_base": ["Qwen/Qwen3-8B", "--port", "8000", "--max-model-len", "4096",
                       "--enforce-eager"],
 }
@@ -122,6 +127,19 @@ def test_a_rejected_flag_is_vllms_message(parsed):
     """Input: `M --no-such-flag`. Expect: ok false, vLLM's own error line naming the flag."""
     b = parsed["cases"]["bad_flag"]
     assert b["ok"] is False and "unrecognized arguments: --no-such-flag" in b["error"], b
+
+
+def test_a_json_flag_split_by_shell_quoting_names_the_bad_value(parsed):
+    """Input: a `--compilation-config` value that arrived pre-split into two argv tokens (the
+    shape a JSON blob takes after `shlex.split`/`shlex.join` without its own quoting). Expect:
+    ok false, and the error names the actual truncated JSON vLLM saw, not just pydantic's
+    trailing "For further information visit ..." URL line. Regression test for a bug where
+    `parse()` kept only the last captured line, discarding the one line (`argument
+    --compilation-config/-cc: ...`) that would have pointed straight at the real cause."""
+    s = parsed["cases"]["split_json"]
+    assert s["ok"] is False
+    assert "--compilation-config" in s["error"]
+    assert "prefill_cudagraph_capture_token_sizes" in s["error"]
 
 
 def test_parsing_does_not_initialize_cuda_and_flags_do_not_overlap(parsed):

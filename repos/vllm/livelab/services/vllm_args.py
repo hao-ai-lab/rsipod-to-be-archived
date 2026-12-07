@@ -284,9 +284,18 @@ def parse(argv, parser=None):
             ns = parser.parse_args(list(argv))
             seen = parser.parse_args(list(argv), namespace=argparse.Namespace(
                 kernel_config=_UNSET, **{field_name: _UNSET for field_name in FIELDS}))
-    except SystemExit:                        # argparse error (or --help): its last line
+    except SystemExit:                        # argparse error (or --help)
         lines = out.getvalue().strip().splitlines()
-        return {"ok": False, "error": lines[-1] if lines else "vllm serve: exited parsing"}
+        # argparse prefixes its error with "<prog>: error: <message>"; a pydantic
+        # validation error (e.g. a bad --compilation-config JSON) spans several
+        # lines after that one. Keep everything from there on, not just the last
+        # line, so the actual message (and the invalid input it quotes) survives
+        # instead of being cut down to pydantic's trailing "For further
+        # information visit ..." URL.
+        error_at = next((i for i, line in enumerate(lines) if ": error: " in line), None)
+        error = "\n".join(lines[error_at:]) if error_at is not None else (
+            lines[-1] if lines else "vllm serve: exited parsing")
+        return {"ok": False, "error": error}
     except Exception as e:                    # FlexibleArgumentParser raises ValueError too
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
     args = {field_name: _field_value(ns, field_name) for field_name in FIELDS}
