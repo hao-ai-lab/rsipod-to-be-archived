@@ -8,6 +8,7 @@ tests for farm construction and fault/timeout handling.
 import difflib
 import importlib.util
 import itertools
+import json
 import os
 import shutil
 import signal
@@ -826,6 +827,87 @@ class VllmLabMultiInstanceAndCloseTest(unittest.TestCase):
                 pool.close()
                 self.assertFalse(lab0.server.alive())
                 self.assertEqual(lab0.server.state["stops"], 1)
+
+
+class VllmLabBatchInvariantRetryTest(unittest.TestCase):
+    """`_start_server`'s one-shot retry when our own `VLLM_BATCH_INVARIANT=1` default is
+    unsupported by the model's attention backend (e.g. GDN), which vLLM refuses to boot at
+    all rather than ignore."""
+
+    @staticmethod
+    def _make_fake_site(root):
+        site = os.path.join(root, "site")
+        for mod_name, src_text in FAKE_SOURCES.items():
+            path = os.path.join(site, mod_name.replace(".", os.sep) + ".py")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as fh:
+                fh.write(src_text)
+        return site
+
+    def _boot(self, tmp, attempts, env_extra=None):
+        """`attempts`: one `(report_dict, log_text_or_None)` per `subprocess.run` call, in
+        order. Constructs an unshared `VllmLab` (which calls the real `_start_server` from
+        its own `__init__`) against those faked attempts. Returns `(lab, calls)`: the lab (on
+        success) and each attempt's env; raises whatever `__init__` raises on failure."""
+        site = self._make_fake_site(tmp)
+        env = {"RSIPOD_VLLM_MODEL": "m", "RSIPOD_VLLM_WORK": os.path.join(tmp, "work")}
+        env.update(env_extra or {})
+        base_env = {k: v for k, v in os.environ.items() if k != "VLLM_BATCH_INVARIANT"}
+        calls = []
+
+        def fake_run(cmd, capture_output, text, env, timeout):
+            calls.append(dict(env))
+            report, log_text = attempts[len(calls) - 1]
+            log_path = cmd[cmd.index("--log") + 1]
+            if log_text is not None:
+                with open(log_path, "w") as fh:
+                    fh.write(log_text)
+            return NS(stdout=json.dumps(report), stderr="", returncode=0)
+
+        with (mock.patch.object(CL, "_site_packages", return_value=site),
+              mock.patch.dict(os.environ, {**base_env, **env}, clear=True),
+              mock.patch.object(CL.subprocess, "run", side_effect=fake_run),
+              mock.patch.object(CL, "stop_tree"),
+              mock.patch.object(CL.engine, "load_engine_state", return_value={}),
+              mock.patch.object(CL, "_http_post"),
+              mock.patch.object(CL.client, "send", return_value={"ok": True}),
+              mock.patch.object(CL, "_check_topology")):
+            lab = CL.VllmLab(shared=False)
+        return lab, calls
+
+    def test_retries_once_with_batch_invariant_disabled_after_gdn_boot_failure(self):
+        """Input: a first boot that fails because our own default `VLLM_BATCH_INVARIANT=1`
+        is unsupported (vLLM's refusal message is present, but far enough back in the log to
+        fall outside a naive last-2000-char tail check), and a caller who never set the var
+        itself. Expect: a second attempt with `VLLM_BATCH_INVARIANT=0` in its env, and the
+        handle returned is the second attempt's (pid 4242)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            buried = "x" * 6000 + "\nRuntimeError: VLLM batch_invariant mode is not supported for GDN_ATTN\n" + "y" * 6000
+            lab, calls = self._boot(tmp, [
+                ({"pid": None}, buried),
+                ({"pid": 4242, "healthy_after_s": 1.23}, "ok"),
+            ])
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["VLLM_BATCH_INVARIANT"], "1")
+        self.assertEqual(calls[1]["VLLM_BATCH_INVARIANT"], "0")
+        self.assertEqual(lab.server.pid, 4242)
+
+    def test_never_overrides_a_callers_explicit_batch_invariant_choice(self):
+        """Input: the same boot failure, but the caller set `VLLM_BATCH_INVARIANT=1` itself
+        (not our default). Expect: no retry — one `subprocess.run` call, and the original
+        failure is raised."""
+        with tempfile.TemporaryDirectory() as tmp:
+            log_text = "RuntimeError: VLLM batch_invariant mode is not supported for GDN_ATTN\n"
+            with self.assertRaises(RuntimeError):
+                self._boot(tmp, [({"pid": None}, log_text)], {"VLLM_BATCH_INVARIANT": "1"})
+
+    def test_does_not_retry_on_an_unrelated_boot_failure(self):
+        """Input: a boot failure whose log does not mention batch_invariant at all. Expect:
+        no retry — one `subprocess.run` call, and the original failure is raised."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(RuntimeError):
+                self._boot(tmp, [({"pid": None}, "RuntimeError: out of memory\n")])
 
 
 if __name__ == "__main__":

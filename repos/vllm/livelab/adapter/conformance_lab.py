@@ -491,6 +491,12 @@ class VllmLab:
             "--distributed-executor-backend", "mp",
             "--worker-extension-cls", "adapter.worker_ext.KernelWorkerExtension", *extra_serve_args,
         ]
+        # This default ("1") predates architectures (e.g. GDN attention) whose
+        # backend never implements supports_batch_invariance(); vLLM then
+        # refuses to boot at all. Retry once with it off, but only when *we*
+        # picked the default - a caller's own explicit choice is never
+        # overridden.
+        caller_set_batch_invariant = "VLLM_BATCH_INVARIANT" in os.environ
         t0 = time.perf_counter()
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=960)
         lines = proc.stdout.strip().splitlines()
@@ -498,9 +504,29 @@ class VllmLab:
         if not report.get("healthy_after_s"):
             if report.get("pid"):
                 stop_tree(report["pid"])
-            tail = Path(log_path).read_text(errors="replace")[-2000:] if os.path.isfile(log_path) else ""
-            raise RuntimeError(f"vllm start ({tag}) failed rc={proc.returncode}: "
-                               f"{report.get('findings') or report.get('error')} {tail}")
+            full_log = Path(log_path).read_text(errors="replace") if os.path.isfile(log_path) else ""
+            tail = full_log[-2000:]
+            if (
+                not caller_set_batch_invariant
+                and env.get("VLLM_BATCH_INVARIANT") == "1"
+                and "batch_invariant mode is not supported" in full_log
+            ):
+                print(
+                    "VLLM_BATCH_INVARIANT=1 (our default) is unsupported by this "
+                    "model's attention backend; retrying once with it disabled.",
+                    file=sys.stderr,
+                )
+                env["VLLM_BATCH_INVARIANT"] = "0"
+                t0 = time.perf_counter()
+                proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=960)
+                lines = proc.stdout.strip().splitlines()
+                report = json.loads(lines[-1]) if lines else {}
+            if not report.get("healthy_after_s"):
+                if report.get("pid"):
+                    stop_tree(report["pid"])
+                tail = Path(log_path).read_text(errors="replace")[-2000:] if os.path.isfile(log_path) else ""
+                raise RuntimeError(f"vllm start ({tag}) failed rc={proc.returncode}: "
+                                   f"{report.get('findings') or report.get('error')} {tail}")
         pid = int(report["pid"])
         state = engine.load_engine_state(self.cache_root, pid) or {}
         srv = _ServerHandle(pid, port, kernel_dir, round(time.perf_counter() - t0, 3),
